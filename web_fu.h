@@ -3243,7 +3243,8 @@ main_web(config_web_t * config)
 
     struct addrinfo hints = {};
     //memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET6;
+    hints.ai_family = AF_INET;
+    //hints.ai_family = AF_INET6;
     hints.ai_socktype = SOCK_STREAM;
     // AI_V4MAPPED will make IPv4 addresses look like IPv6 so we'll treat
     // everything as IPv6 internally
