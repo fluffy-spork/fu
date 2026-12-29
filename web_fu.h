@@ -8,6 +8,7 @@
 
 #include <netinet/tcp.h>
 
+#include "net.h"
 #include "tls.h"
 #include "file_fu.h"
 
@@ -66,6 +67,9 @@ ENUM_BLOB(method, METHOD)
     E(json, "application/json", var) \
     E(mpg, "video/mpeg", var) \
     E(sqlite, "application/vnd.sqlite3", var) \
+    E(ca_cert, "application/x-x509-ca-cert", var) \
+    E(user_cert, "application/x-x509-user-cert", var) \
+    E(p12, "application/x-pkcs12", var) \
 
 ENUM_BLOB(content_type, CONTENT_TYPE)
 
@@ -121,6 +125,8 @@ typedef int (* request_task_f)(request_t *);
 struct request_s {
     int fd;
     tls_t * tls;
+
+    blob_t * client_fingerprint;
 
     struct timespec received;
 
@@ -301,6 +307,9 @@ log_endpoint(endpoint_t * ep)
     }
 }
 
+blob_t * pem_ca_cert_web;
+
+const s3_t * s3_web;
 // where to load resources
 const blob_t * res_dir_web;
 // where file uploads are stored defaults to "uploads" with "uploads/<randomid>"
@@ -748,8 +757,10 @@ reuse_request(request_t * req)
 
     req->session_id = 0;
     req->session_supported = false;
+    erase_blob(req->session_cookie);
     req->user_id = 0;
     erase_blob(req->user_alias);
+    erase_blob(req->client_fingerprint);
 
     req->cart_id = 0;
 
@@ -766,7 +777,6 @@ reuse_request(request_t * req)
     erase_blob(req->request_head);
     req->request_head_parsed = false;
     erase_blob(req->request_body);
-    erase_blob(req->session_cookie);
 
     req->endpoint = NULL;
 }
@@ -795,6 +805,7 @@ new_request()
     req->body = blob(MAX_RESPONSE_BODY);
 
     req->tls = new_server_tls();
+    req->client_fingerprint = blob(64);
 
     reuse_request(req);
 
@@ -1523,6 +1534,31 @@ redirect_next_endpoint(request_t * req, endpoint_t * ep, endpoint_t * default_ep
     }
 }
 
+
+error_t
+_insert_session_web(db_t * db, s64 * session_id, s64 user_id, s64 expires, blob_t * cookie)
+{
+    s64 new_id = random_s64_fu();
+
+    sqlite3_stmt * stmt;
+    if (prepare_db(db, &stmt, B("insert into session_web (session_id, user_id, created, modified, expires, cookie) values (?, ?, unixepoch(), unixepoch(), unixepoch() + ?, ?)"))) {
+        return -1;
+    }
+    s64_bind_db(stmt, 1, new_id);
+    s64_bind_db(stmt, 2, user_id);
+    s64_bind_db(stmt, 3, expires);
+    text_bind_db(stmt, 4, cookie);
+    sqlite3_step(stmt);
+    if (finalize_db(stmt)) {
+        return -1;
+    }
+
+    *session_id = new_id;
+
+    return 0;
+}
+
+
 // TODO(jason): re-evaluate if this flow is correct.  possibly make all sqlite errors an assert/abort?
 // this create seems odd i don't think it's quite right.  the only place that
 // sessions seem to need to be created is the email_login_code_handler.
@@ -1541,7 +1577,12 @@ _session_web(request_t * req, bool create)
 {
     if (req->session_id) return 0;
 
-    require_request_head_web(req);
+    if (valid_blob(req->client_fingerprint)) {
+        set_blob(req->session_cookie, req->client_fingerprint);
+    }
+    else {
+        require_request_head_web(req);
+    }
 
     //debug_blob(req->session_cookie);
 
@@ -1577,28 +1618,16 @@ _session_web(request_t * req, bool create)
     }
 
     if (create) {
-        s64 new_id = random_s64_fu();
-
         blob_t * cookie = stk_blob(32);
         add_random_blob(cookie, 16);
 
         //log_var_blob(cookie);
 
-        sqlite3_stmt * stmt;
-        if (prepare_db(app.db, &stmt, B("insert into session_web (session_id, created, modified, expires, cookie) values (?, unixepoch(), unixepoch(), unixepoch() + ?, ?)"))) {
-            internal_server_error_response(req);
-            return -1;
-        }
-        s64_bind_db(stmt, 1, new_id);
-        s64_bind_db(stmt, 2, COOKIE_EXPIRES_WEB);
-        text_bind_db(stmt, 3, cookie);
-        sqlite3_step(stmt);
-        if (finalize_db(stmt)) {
+        if (_insert_session_web(app.db, &req->session_id, 0, COOKIE_EXPIRES_WEB, cookie)) {
             internal_server_error_response(req);
             return -1;
         }
 
-        req->session_id = new_id;
         set_blob(req->session_cookie, cookie);
 
         blob_t * c = stk_blob(255);
@@ -1657,27 +1686,27 @@ _set_redirect_url_web(request_t * req)
             NULL, req->uri, req->session_id);
 }
 
+
 int
-require_user_web(request_t * req, const endpoint_t * auth)
+require_user_web(request_t * req, const endpoint_t * join)
 {
+    dev_error(join == NULL);
+
     if (require_session_web(req)) return -1;
 
     if (req->user_id) return 0;
 
-    if (!auth) {
-        not_found_response(req);
-        return -1;
-    }
-
-    if (_set_redirect_url_web(req)) {
+    //if (_set_redirect_url_web(req)) {
+    if (false) {
         internal_server_error_response(req);
     }
     else {
-        redirect_endpoint(req, auth, NULL);
+        redirect_endpoint(req, join, NULL);
     }
 
     return 1;
 }
+
 
 // requires a session and if no user sets redirect url for after login
 int
@@ -1703,6 +1732,39 @@ res_handler(endpoint_t * ep, request_t * req)
     UNUSED(ep);
 
     return file_response(req, res_dir_web, req->path, 0, 0);
+}
+
+
+int
+ca_crt_handler(endpoint_t * ep, request_t * req)
+{
+    UNUSED(ep);
+
+    ok_response(req, ca_cert_content_type);
+    add_blob(req->body, pem_ca_cert_web);
+
+    return 0;
+}
+
+
+error_t
+new_user_web(request_t * req, blob_t * p12_out)
+{
+    if (new_client_certificate_tls(req->client_fingerprint, p12_out)) {
+        return -1;
+    }
+
+    // TODO(jason): when should a cert session expire?
+    if (begin_db(app.db)
+        || insert_user_app(app.db, &req->user_id, req->client_fingerprint, req->user_alias, 0)
+        || _insert_session_web(app.db, &req->session_id, req->user_id, COOKIE_EXPIRES_WEB, req->client_fingerprint)
+        || commit_db(app.db))
+    {
+        rollback_db(app.db);
+        return -1;
+    }
+
+    return 0;
 }
 
 
@@ -3056,10 +3118,10 @@ fork_worker_web(int srv_fd, int (* after_fork_f)())
     // etc
     if (after_fork_f) after_fork_f();
 
-    flush_log();
-
     while (1)
     {
+        flush_log();
+
         int client_fd = accept(srv_fd, (struct sockaddr *)&client_addr, &client_addr_len);
         if (client_fd == -1) {
             log_errno("accept");
@@ -3077,8 +3139,10 @@ fork_worker_web(int srv_fd, int (* after_fork_f)())
             exit(EXIT_FAILURE);
         }
 
+        blob_t * client_fingerprint = stk_blob(req->client_fingerprint->capacity);
+
         // SSL_accept, do handshake or anything necessary to prepare for sending app data
-        if (accept_tls(req->tls, client_fd)) {
+        if (accept_tls(req->tls, client_fd, client_fingerprint)) {
             close(client_fd);
             continue;
         }
@@ -3086,6 +3150,7 @@ fork_worker_web(int srv_fd, int (* after_fork_f)())
         int rc;
 handle_request:
         req->fd = client_fd;
+        set_blob(req->client_fingerprint, client_fingerprint);
 
         // where the magic happens
         rc = handle_request(req);
@@ -3139,17 +3204,13 @@ upgrade_db_web(const blob_t * db_file)
 int
 url_dev_web(blob_t * url, const blob_t * hostname, const s64 port, const blob_t * path)
 {
-    if (dev_mode()) {
-        add_blob(url, B("http://"));
-        add_blob(url, hostname);
-        if (port > 0) {
-            write_blob(url, ":", 1);
-            add_s64_blob(url, port);
-        }
-    }
-    else {
-        add_blob(url, B("https://"));
-        add_blob(url, hostname);
+    // TODO(jason): now that everything is https only, it's really only the
+    // port that's important.
+    add_blob(url, B("https://"));
+    add_blob(url, hostname);
+    if (port > 0 && port != 443) {
+        write_blob(url, ":", 1);
+        add_s64_blob(url, port);
     }
 
     if (valid_blob(path)) {
@@ -3162,14 +3223,48 @@ url_dev_web(blob_t * url, const blob_t * hostname, const s64 port, const blob_t 
     return 0;
 }
 
+// TODO(jason): calculate the max workers based on the amount of RAM in prod mode.
+// use a small fixed amount in dev_mode.  if using some amount of memory may
+// have to just create new workers until that amount and then save the number
+// of workers.  Can't really know the exact amount of memory a worker will use
+// some it could require monitoring the amount of available memory and
+// adding/removing workers as necessary to keep below max memory usage.
+#define MAX_WORKERS_WEB 100
+#define DEV_WORKERS_WEB 10
+
 int
-init_web(config_web_t * config)
+_init_web(config_web_t * config)
 {
     res_dir_web = config->res_dir;
     upload_dir_web = config->upload_dir;
 
+    if (config->port == 0) {
+        config->port = 8443;
+    }
+
+    if (!config->hostname) {
+        config->hostname = blob(256);
+    }
+
+    if (empty_blob(config->hostname)) {
+        local_hostname_net(config->hostname);
+    }
+
+    if (empty_blob(config->base_url)) {
+        url_dev_web(config->base_url, config->hostname, config->port, NULL);
+
+        //debug_blob(config->base_url);
+    }
+
+    if (config->n_dev_workers < 1) config->n_dev_workers = DEV_WORKERS_WEB;
+    if (config->n_workers < 1) config->n_workers = MAX_WORKERS_WEB;
+
     // TODO(jason): if s3 is NULL, use local implementation
     if (!config->s3) {
+        blob_t * url = stk_blob(1024);
+        path_file_fu(url, config->base_url, B("/files"));
+        config->s3 = new_local_s3(url);
+
         error_log("missing s3 config", "web", 1);
         return -1;
     }
@@ -3188,7 +3283,11 @@ init_web(config_web_t * config)
         exit(EXIT_FAILURE);
     }
 
-    init_tls(config->hostname);
+    pem_ca_cert_web = blob(1024);
+    if (init_server_tls(config->hostname, pem_ca_cert_web)) {
+        log_errno("failed to init server tls");
+        return -1;
+    }
 
     init_res_web();
 
@@ -3201,15 +3300,6 @@ init_web(config_web_t * config)
     return upgrade_db_web(app.main_db_file);
 }
 
-// TODO(jason): calculate the max workers based on the amount of RAM in prod mode.
-// use a small fixed amount in dev_mode.  if using some amount of memory may
-// have to just create new workers until that amount and then save the number
-// of workers.  Can't really know the exact amount of memory a worker will use
-// some it could require monitoring the amount of available memory and
-// adding/removing workers as necessary to keep below max memory usage.
-#define MAX_WORKERS_WEB 100
-#define DEV_WORKERS_WEB 10
-
 // doesn't return.  calls exit() on failure
 // TODO(jason): is param of init_func(config_web_t) pointer a better option for
 // doing config?
@@ -3219,23 +3309,17 @@ main_web(config_web_t * config)
 {
     assert_not_null(config->res_dir);
 
-    if (valid_blob(config->hostname) && empty_blob(config->base_url)) {
-        url_dev_web(config->base_url, config->hostname, config->port, NULL);
-
-        //debug_blob(config->base_url);
+    if (_init_web(config)) {
+        exit(EXIT_FAILURE);
     }
 
-    // no idea what this should be
-    const int backlog = 20;
-
-    if (config->n_dev_workers < 1) config->n_dev_workers = DEV_WORKERS_WEB;
-    if (config->n_workers < 1) config->n_workers = MAX_WORKERS_WEB;
+    log_var_blob(config->hostname);
+    log_var_s64(config->port);
 
     const int n_workers = dev_mode() ? config->n_dev_workers : config->n_workers;
 
-    if (init_web(config)) {
-        exit(EXIT_FAILURE);
-    }
+    // no idea what this should be
+    const int backlog = 20;
 
     // setup server socket to listen for requests
     int srv_fd = -1;
