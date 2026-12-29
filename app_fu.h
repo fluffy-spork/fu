@@ -210,7 +210,7 @@ backup_main_db_app(void)
     }
 
     // NOTE(jason): vacuum into won't work if a file already exists
-    // If the file exists a backup is already in progress or crashed.  this might prevent multiple 
+    // If the file exists a backup is already in progress or crashed.  this might prevent multiple
     if (exists_file(backup_file)) {
 //        delete_file(backup_file);
         rc = log_errno("skipping backup, file exists");
@@ -559,14 +559,11 @@ init_app_fu(const char * state_dir, void (* flush_log_f)(void))
     init_http();
 
     app.s3 = new_default_s3();
-    if (!app.s3) {
-        rc = -1;
-        goto cleanup;
-    }
-
-    if (restore_main_db_app(app.s3)) {
-        rc = log_errno("db restore failed");
-        goto cleanup;
+    if (app.s3) {
+        if (restore_main_db_app(app.s3)) {
+            rc = log_errno("db restore failed");
+            goto cleanup;
+        }
     }
 
     if (upgrade_db_app(app.main_db_file)) {
